@@ -522,7 +522,6 @@ func (h *Handler) handleGetHeadPost(w http.ResponseWriter, r *http.Request) (sta
 			}
 			return http.StatusInternalServerError, err
 		}
-		}
 	}
 	if fi.IsDir() {
 		if r.Method == http.MethodHead {
@@ -1740,7 +1739,6 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 			}
 			created = true
 		}
-	}
 		ld = LockDetails{
 			Root:      reqPath,
 			Duration:  duration,
