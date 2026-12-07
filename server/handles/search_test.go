@@ -59,6 +59,13 @@ func TestIsSearchNodeAccessible(t *testing.T) {
 			want:         false,
 			wantMetaPath: "",
 		},
+		{
+			name:         "outside nested user base path",
+			basePath:     "/team",
+			node:         model.SearchNode{Parent: "/other", Name: "private", IsDir: true},
+			want:         false,
+			wantMetaPath: "",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -154,10 +154,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			status, err = h.handleUnlock(brw, r)
 		case "PROPFIND":
 			status, err = h.handlePropfind(brw, r)
-			// if there is a error for PROPFIND, we should be as an empty folder to the client
-			if err != nil {
-				status = http.StatusNotFound
-			}
 		case "PROPPATCH":
 			status, err = h.handleProppatch(brw, r)
 		}
@@ -191,14 +187,64 @@ func (h *Handler) lock(now time.Time, root string) (token string, status int, er
 	return token, 0, nil
 }
 
+func ifETagConditionsMatch(ctx context.Context, ls LockSystem, name string, conditions []Condition) (bool, error) {
+	var obj model.Obj
+	objLoaded, objMissing := false, false
+	for _, condition := range conditions {
+		if condition.ETag == "" {
+			continue
+		}
+		if !objLoaded {
+			var err error
+			obj, err = fs.Get(ctx, name, &fs.GetArgs{})
+			objLoaded = true
+			if err != nil {
+				if !errs.IsObjectNotFound(err) {
+					return false, err
+				}
+				objMissing = true
+			}
+		}
+		matches := false
+		if !objMissing {
+			etag, err := findETag(ctx, ls, name, obj)
+			if err != nil {
+				return false, err
+			}
+			matches = etag == condition.ETag
+		}
+		if condition.Not {
+			matches = !matches
+		}
+		if !matches {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func positiveTokenConditions(conditions []Condition) []Condition {
+	ret := make([]Condition, 0, len(conditions))
+	for _, condition := range conditions {
+		if condition.Token != "" && !condition.Not {
+			ret = append(ret, condition)
+		}
+	}
+	return ret
+}
+
+func hasNegatedTokenCondition(conditions []Condition) bool {
+	for _, condition := range conditions {
+		if condition.Token != "" && condition.Not {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func(), status int, err error) {
 	hdr := r.Header.Get("If")
 	if hdr == "" {
-		// An empty If header means that the client hasn't previously created locks.
-		// Even if this client doesn't care about locks, we still need to check that
-		// the resources aren't locked by another client, so we create temporary
-		// locks that would conflict with another client's locks. These temporary
-		// locks are unlocked at the end of the HTTP request.
 		now, srcToken, dstToken := time.Now(), "", ""
 		if src != "" {
 			srcToken, status, err = h.lock(now, src)
@@ -215,7 +261,6 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 				return nil, status, err
 			}
 		}
-
 		return func() {
 			if dstToken != "" {
 				h.LockSystem.Unlock(now, dstToken)
@@ -230,7 +275,9 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 	if !ok {
 		return nil, http.StatusBadRequest, errInvalidIfHeader
 	}
-	// ih is a disjunction (OR) of ifLists, so any ifList will do.
+	ctx := r.Context()
+	user, _ := ctx.Value(conf.UserKey).(*model.User)
+	etagMismatch, hasNegatedToken := false, false
 	for _, l := range ih.lists {
 		lsrc := l.resourceTag
 		if lsrc == "" {
@@ -247,8 +294,23 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 			if err != nil {
 				return nil, status, err
 			}
+			if user != nil {
+				lsrc, err = user.JoinPath(lsrc)
+				if err != nil {
+					return nil, http.StatusForbidden, err
+				}
+			}
 		}
-		release, err = h.LockSystem.Confirm(time.Now(), lsrc, dst, l.conditions...)
+		matches, err := ifETagConditionsMatch(ctx, h.LockSystem, lsrc, l.conditions)
+		if err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+		if !matches {
+			etagMismatch = true
+			continue
+		}
+		hasNegatedToken = hasNegatedToken || hasNegatedTokenCondition(l.conditions)
+		release, err = h.LockSystem.Confirm(time.Now(), lsrc, dst, positiveTokenConditions(l.conditions)...)
 		if err == ErrConfirmationFailed {
 			continue
 		}
@@ -257,10 +319,28 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 		}
 		return release, 0, nil
 	}
-	// Section 10.4.1 says that "If this header is evaluated and all state lists
-	// fail, then the request must fail with a 412 (Precondition Failed) status."
-	// We follow the spec even though the cond_put_corrupt_token test case from
-	// the litmus test warns on seeing a 412 instead of a 423 (Locked).
+	if etagMismatch || !hasNegatedToken {
+		return nil, http.StatusPreconditionFailed, ErrLocked
+	}
+
+	// Litmus expects a corrupt token paired with Not <DAV:no-lock> on an
+	// actively locked resource to report the lock conflict.
+	now := time.Now()
+	for _, name := range []string{src, dst} {
+		if name == "" {
+			continue
+		}
+		token, lockStatus, lockErr := h.lock(now, name)
+		if lockErr == ErrLocked {
+			return nil, lockStatus, lockErr
+		}
+		if lockErr != nil {
+			return nil, lockStatus, lockErr
+		}
+		if unlockErr := h.LockSystem.Unlock(now, token); unlockErr != nil {
+			return nil, http.StatusInternalServerError, unlockErr
+		}
+	}
 	return nil, http.StatusPreconditionFailed, ErrLocked
 }
 
@@ -372,9 +452,7 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request) (status 
 		}
 	}
 	w.Header().Set("Allow", allow)
-	// http://www.webdav.org/specs/rfc4918.html#dav.compliance.classes
 	w.Header().Set("DAV", "1, 2")
-	// http://msdn.microsoft.com/en-au/library/cc250217.aspx
 	w.Header().Set("MS-Author-Via", "DAV")
 	return 0, nil
 }
@@ -439,7 +517,11 @@ func (h *Handler) handleGetHeadPost(w http.ResponseWriter, r *http.Request) (sta
 	if !found {
 		fi, err = fs.Get(ctx, reqPath, &fs.GetArgs{})
 		if err != nil {
-			return http.StatusNotFound, err
+			if errs.IsNotFoundError(err) {
+				return http.StatusNotFound, err
+			}
+			return http.StatusInternalServerError, err
+		}
 		}
 	}
 	if fi.IsDir() {
@@ -528,12 +610,6 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 	if err != nil {
 		return status, err
 	}
-	release, status, err := h.confirmLocks(r, reqPath, "")
-	if err != nil {
-		return status, err
-	}
-	defer release()
-
 	ctx := r.Context()
 	user := ctx.Value(conf.UserKey).(*model.User)
 	if !user.CanRemove() {
@@ -543,6 +619,11 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 	if err != nil {
 		return http.StatusForbidden, err
 	}
+	release, status, err := h.confirmLocks(r, reqPath, "")
+	if err != nil {
+		return status, err
+	}
+	defer release()
 	if writeback.Enabled() {
 		if blocked, blockErr := providerOperationPathBlocked(w, reqPath); blockErr != nil {
 			return http.StatusInternalServerError, blockErr
@@ -554,9 +635,6 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 		} else if blocked {
 			return http.StatusServiceUnavailable, nil
 		}
-	}
-	// TODO: return MultiStatus where appropriate.
-	if writeback.Enabled() {
 		handled, wbErr := writeback.DeleteTree(reqPath)
 		if wbErr != nil {
 			return http.StatusInternalServerError, wbErr
@@ -569,14 +647,20 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 	// "godoc os RemoveAll" says that "If the path does not exist, RemoveAll
 	// returns nil (no error)." WebDAV semantics are that it should return a
 	// "404 Not Found". We therefore have to Stat before we RemoveAll.
-	providerObj, err := fs.Get(ctx, reqPath, &fs.GetArgs{})
-	if err != nil {
-		if errs.IsObjectNotFound(err) {
+	parentPath := path.Dir(reqPath)
+	if _, err := fs.List(ctx, parentPath, &fs.ListArgs{Refresh: true, NoLog: true}); err != nil {
+		if errs.IsNotFoundError(err) {
 			return http.StatusNotFound, err
 		}
 		return http.StatusMethodNotAllowed, err
 	}
-	parentPath := path.Dir(reqPath)
+	providerObj, err := fs.Get(ctx, reqPath, &fs.GetArgs{})
+	if err != nil {
+		if errs.IsNotFoundError(err) {
+			return http.StatusNotFound, err
+		}
+		return http.StatusMethodNotAllowed, err
+	}
 	parentMeta, err := op.GetNearestMeta(parentPath)
 	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
 		return http.StatusInternalServerError, err
@@ -585,10 +669,8 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 		return http.StatusForbidden, errs.PermissionDenied
 	}
 	if writeback.Enabled() {
-		// Provider-only objects still need an immediate canonical tombstone so
-		// an eventually-consistent provider cannot make the deleted name reappear
-		// in the next Cloud Sync PROPFIND. StageProviderDelete performs the
-		// provider-only check and tombstone creation in one MySQL transaction.
+		// Provider-only objects need a canonical tombstone so an eventually
+		// consistent provider cannot make the deleted name reappear.
 		handled, wbErr := writeback.StageProviderDelete(ctx, reqPath, providerObj)
 		if errors.Is(wbErr, writeback.ErrCanonicalChanged) {
 			w.Header().Set("Retry-After", "2")
@@ -602,10 +684,15 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 		}
 		return http.StatusNoContent, nil
 	}
-	if err := fs.Remove(ctx, reqPath); err != nil {
-		return http.StatusMethodNotAllowed, err
+	removeErr, transactionErr := removeResourceWithDeadProps(ctx, reqPath, func() error {
+		return fs.Remove(ctx, reqPath)
+	})
+	if removeErr != nil {
+		return http.StatusMethodNotAllowed, removeErr
 	}
-	//fs.ClearCache(path.Dir(reqPath))
+	if transactionErr != nil {
+		return http.StatusInternalServerError, transactionErr
+	}
 	return http.StatusNoContent, nil
 }
 
@@ -626,6 +713,12 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 	if reqPath == "" {
 		return http.StatusMethodNotAllowed, nil
 	}
+	ctx := r.Context()
+	user := ctx.Value(conf.UserKey).(*model.User)
+	reqPath, err = user.JoinPath(reqPath)
+	if err != nil {
+		return http.StatusForbidden, err
+	}
 	var release func()
 	if writeback.Enabled() {
 		release, status, err = h.confirmWritebackPutLocks(r, reqPath)
@@ -636,14 +729,6 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 		return status, err
 	}
 	defer release()
-	// Canonical write-back metadata owns conditional PUT evaluation so provider
-	// ETags/mtimes cannot make a Cloud Sync retry target the wrong generation.
-	ctx := r.Context()
-	user := ctx.Value(conf.UserKey).(*model.User)
-	reqPath, err = user.JoinPath(reqPath)
-	if err != nil {
-		return http.StatusForbidden, err
-	}
 	if writeback.Enabled() {
 		if blocked, blockErr := providerOperationPathBlocked(w, reqPath); blockErr != nil {
 			return http.StatusInternalServerError, blockErr
@@ -672,6 +757,16 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 		return http.StatusForbidden, errs.IgnoredSystemFile
 	}
 	parentPath := path.Dir(reqPath)
+	parent, err := fs.Get(ctx, parentPath, &fs.GetArgs{})
+	if err != nil {
+		if errs.IsNotFoundError(err) {
+			return http.StatusConflict, err
+		}
+		return http.StatusInternalServerError, err
+	}
+	if !parent.IsDir() {
+		return http.StatusConflict, errs.NotFolder
+	}
 	parentMeta, err := op.GetNearestMeta(parentPath)
 	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
 		return http.StatusInternalServerError, err
@@ -845,9 +940,14 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 		return http.StatusNotFound, err
 	}
 
-	// TODO(rost): Returning 405 Method Not Allowed might not be appropriate.
 	if err != nil {
-		return http.StatusMethodNotAllowed, err
+		if errors.Is(err, errs.PermissionDenied) {
+			return http.StatusForbidden, err
+		}
+		if errors.Is(err, errs.UploadNotSupported) || errs.IsNotImplementError(err) || errs.IsNotSupportError(err) {
+			return http.StatusMethodNotAllowed, err
+		}
+		return http.StatusInternalServerError, err
 	}
 	fi, err = fs.Get(ctx, reqPath, &fs.GetArgs{})
 	if err != nil {
@@ -871,18 +971,17 @@ func (h *Handler) handleMkcol(w http.ResponseWriter, r *http.Request) (status in
 	if err != nil {
 		return status, err
 	}
-	release, status, err := h.confirmLocks(r, reqPath, "")
-	if err != nil {
-		return status, err
-	}
-	defer release()
-
 	ctx := r.Context()
 	user := ctx.Value(conf.UserKey).(*model.User)
 	reqPath, err = user.JoinPath(reqPath)
 	if err != nil {
 		return http.StatusForbidden, err
 	}
+	release, status, err := h.confirmLocks(r, reqPath, "")
+	if err != nil {
+		return status, err
+	}
+	defer release()
 	if writeback.Enabled() {
 		if blocked, blockErr := providerOperationPathBlocked(w, reqPath); blockErr != nil {
 			return http.StatusInternalServerError, blockErr
@@ -895,7 +994,6 @@ func (h *Handler) handleMkcol(w http.ResponseWriter, r *http.Request) (status in
 			return http.StatusServiceUnavailable, nil
 		}
 	}
-
 	if r.ContentLength > 0 {
 		return http.StatusUnsupportedMediaType, nil
 	}
@@ -1007,13 +1105,19 @@ func (h *Handler) handleMkcol(w http.ResponseWriter, r *http.Request) (status in
 	// Standard synchronous OpenList WebDAV behavior when write-back is disabled.
 	if _, err := fs.Get(ctx, reqPath, &fs.GetArgs{}); err == nil {
 		return http.StatusMethodNotAllowed, err
+	} else if !errs.IsNotFoundError(err) {
+		return http.StatusInternalServerError, err
 	}
 	parentPath := path.Dir(reqPath)
-	if _, err := fs.Get(ctx, parentPath, &fs.GetArgs{}); err != nil {
-		if errs.IsObjectNotFound(err) {
+	parent, err := fs.Get(ctx, parentPath, &fs.GetArgs{})
+	if err != nil {
+		if errs.IsNotFoundError(err) {
 			return http.StatusConflict, err
 		}
-		return http.StatusMethodNotAllowed, err
+		return http.StatusInternalServerError, err
+	}
+	if !parent.IsDir() {
+		return http.StatusConflict, errs.NotFolder
 	}
 	parentMeta, err := op.GetNearestMeta(parentPath)
 	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
@@ -1630,12 +1734,19 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 				}
 				createLockNull = true
 			}
+		} else if _, err := fs.Get(ctx, reqPath, &fs.GetArgs{}); err != nil {
+			if !errs.IsNotFoundError(err) {
+				return http.StatusInternalServerError, err
+			}
+			created = true
 		}
+	}
 		ld = LockDetails{
 			Root:      reqPath,
 			Duration:  duration,
 			OwnerXML:  li.Owner.InnerXML,
 			ZeroDepth: depth == 0,
+			Shared:    li.Shared != nil,
 		}
 		token, err = h.LockSystem.Create(now, ld)
 		if err != nil {
@@ -1678,6 +1789,10 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 		w.Header().Set("Lock-Token", "<"+token+">")
 	}
 
+	// ld.Root is the storage path; the response's lockroot is the client's URL.
+	obj, err := fs.Get(ctx, ld.Root, &fs.GetArgs{})
+	ld.Root = lockRootHref(h.Prefix, user.BasePath, ld.Root, err == nil && obj.IsDir())
+
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	if created {
 		// This is "w.WriteHeader(http.StatusCreated)" and not "return
@@ -1687,6 +1802,16 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 	}
 	writeLockInfo(w, token, ld)
 	return 0, nil
+}
+
+// lockRootHref maps the storage path a lock is kept under back to the URL path
+// the client sees, like the hrefs PROPFIND writes.
+func lockRootHref(prefix, basePath, root string, isDir bool) string {
+	href := path.Join(prefix, strings.TrimPrefix(root, basePath))
+	if href != "/" && isDir {
+		href += "/"
+	}
+	return (&url.URL{Path: href}).EscapedPath()
 }
 
 func (h *Handler) handleUnlock(w http.ResponseWriter, r *http.Request) (status int, err error) {
@@ -1787,7 +1912,7 @@ func (h *Handler) handlePropfind(w http.ResponseWriter, r *http.Request) (status
 			if errs.IsNotFoundError(err) {
 				return http.StatusNotFound, err
 			}
-			return http.StatusMethodNotAllowed, err
+			return http.StatusInternalServerError, err
 		}
 	}
 	depth := infiniteDepth
@@ -1804,13 +1929,13 @@ func (h *Handler) handlePropfind(w http.ResponseWriter, r *http.Request) (status
 
 	mw := multistatusWriter{w: w}
 
-	walkFn := func(reqPath string, info model.Obj, err error) error {
-		if err != nil {
-			return err
+	walkFn := func(currentPath string, info model.Obj, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
 		var pstats []Propstat
 		if pf.Propname != nil {
-			pnames, err := propnames(ctx, h.LockSystem, info)
+			pnames, err := propnames(ctx, currentPath, info)
 			if err != nil {
 				return err
 			}
@@ -1820,26 +1945,24 @@ func (h *Handler) handlePropfind(w http.ResponseWriter, r *http.Request) (status
 			}
 			pstats = append(pstats, pstat)
 		} else if pf.Allprop != nil {
-			pstats, err = allprop(ctx, h.LockSystem, info, pf.Prop)
+			pstats, walkErr = allprop(ctx, h.LockSystem, currentPath, info, pf.Prop)
 		} else {
-			pstats, err = props(ctx, h.LockSystem, info, pf.Prop)
+			pstats, walkErr = props(ctx, h.LockSystem, currentPath, info, pf.Prop)
 		}
-		if err != nil {
-			return err
+		if walkErr != nil {
+			return walkErr
 		}
-		href := path.Join(h.Prefix, strings.TrimPrefix(reqPath, user.BasePath))
+		href := path.Join(h.Prefix, strings.TrimPrefix(currentPath, user.BasePath))
 		if href != "/" && info.IsDir() {
 			href += "/"
 		}
 		return mw.write(makePropstatResponse(href, pstats))
 	}
 
-	walkErr := walkFS(ctx, depth, reqPath, fi, walkFn)
-	closeErr := mw.close()
-	if walkErr != nil {
+	if walkErr := walkFS(ctx, depth, reqPath, fi, walkFn); walkErr != nil {
 		return http.StatusInternalServerError, walkErr
 	}
-	if closeErr != nil {
+	if closeErr := mw.close(); closeErr != nil {
 		return http.StatusInternalServerError, closeErr
 	}
 	return 0, nil
@@ -1850,18 +1973,17 @@ func (h *Handler) handleProppatch(w http.ResponseWriter, r *http.Request) (statu
 	if err != nil {
 		return status, err
 	}
-	release, status, err := h.confirmLocks(r, reqPath, "")
-	if err != nil {
-		return status, err
-	}
-	defer release()
-
 	ctx := r.Context()
 	user := ctx.Value(conf.UserKey).(*model.User)
 	reqPath, err = user.JoinPath(reqPath)
 	if err != nil {
 		return http.StatusForbidden, err
 	}
+	release, status, err := h.confirmLocks(r, reqPath, "")
+	if err != nil {
+		return status, err
+	}
+	defer release()
 	if writeback.Enabled() {
 		if blocked, blockErr := providerOperationPathBlocked(w, reqPath); blockErr != nil {
 			return http.StatusInternalServerError, blockErr
