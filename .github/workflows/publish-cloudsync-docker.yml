@@ -71,7 +71,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.candidate.outputs.version }}
         run: |
           set -euo pipefail
-          version_output="$(docker run --rm "$IMAGE" version)"
+          version_output="$(docker run --rm --entrypoint /entrypoint.sh "$IMAGE" version)"
           printf '%s\n' "$version_output"
           test "$(printf '%s\n' "$version_output" | sed -n 's/^Version: //p')" = "$RELEASE_VERSION"
           built_commit="$(printf '%s\n' "$version_output" | sed -n 's/^Commit ID: //p')"
