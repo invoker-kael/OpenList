@@ -2,18 +2,41 @@ name: Publish CloudSync Docker
 
 on:
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: OpenList custom application version (not an image channel)
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   build_and_push:
-    name: Build and push linux/amd64
+    name: Build and qualify linux/amd64 candidate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout selected branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Define candidate
+        id: candidate
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-cloudsync\.(snapshot\.)?[1-9][0-9]*$ ]]; then
+            printf '%s\n' 'Invalid custom OpenList release version' >&2
+            exit 2
+          fi
+          printf 'version=%s\nimage=invokerkael/openlist:rc-%s-%s-%s\n' "$RELEASE_VERSION" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.4'
+      - name: Run OpenList custom regression tests
+        run: go test ./internal/mem ./internal/bootstrap ./internal/writeback ./server/webdav ./server/common ./server/handles ./server ./drivers/115 ./drivers/115_open
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
 
@@ -23,7 +46,7 @@ jobs:
           username: invokerkael
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push
+      - name: Build candidate once
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
         with:
           context: .
@@ -33,8 +56,50 @@ jobs:
             FRONTEND_REPO=invoker-kael/OpenList-Frontend
             FRONTEND_REF=0a2d5e185bbf91c6b867904d806fbfd6f2fe20f9
             FRONTEND_I18N_URL=https://github.com/OpenListTeam/OpenList-Frontend/releases/download/v4.2.7/i18n.tar.gz
-          push: true
-          tags: |
-            invokerkael/openlist:cloudsync-writeback
-            invokerkael/openlist:cloudsync-writeback-${{ github.sha }}
+            OPENLIST_RELEASE_VERSION=${{ steps.candidate.outputs.version }}
+          load: true
+          tags: ${{ steps.candidate.outputs.image }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.candidate.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
           provenance: false
+      - name: Verify candidate identity and health
+        shell: bash
+        env:
+          IMAGE: ${{ steps.candidate.outputs.image }}
+          RELEASE_VERSION: ${{ steps.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+          version_output="$(docker run --rm "$IMAGE" version)"
+          printf '%s\n' "$version_output"
+          test "$(printf '%s\n' "$version_output" | sed -n 's/^Version: //p')" = "$RELEASE_VERSION"
+          built_commit="$(printf '%s\n' "$version_output" | sed -n 's/^Commit ID: //p')"
+          [[ "$built_commit" =~ ^[0-9a-f]{7,40}$ && "$GITHUB_SHA" == "$built_commit"* ]]
+          test "$(printf '%s\n' "$version_output" | sed -n 's/^WebVersion: //p')" = "0a2d5e185bbf91c6b867904d806fbfd6f2fe20f9"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE")" = "$GITHUB_SHA"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$IMAGE")" = "$RELEASE_VERSION"
+          cid="$(docker run -d --publish 127.0.0.1::5244 "$IMAGE")"
+          trap 'docker rm -fv "$cid" >/dev/null' EXIT
+          addr="$(docker port "$cid" 5244/tcp)"
+          ready=0
+          for attempt in $(seq 1 40); do
+            if curl -fsS "http://$addr/api/public/settings" | jq -e '.code == 200' >/dev/null; then
+              ready=1; break
+            fi
+            sleep 2
+          done
+          test "$ready" -eq 1
+          test "$(curl -sS -X PROPFIND -o /dev/null -w '%{http_code}' "http://$addr/dav/")" = "401"
+      - name: Push the verified candidate only
+        shell: bash
+        env:
+          IMAGE: ${{ steps.candidate.outputs.image }}
+          RELEASE_VERSION: ${{ steps.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+          push_output="$(docker push "$IMAGE")"
+          printf '%s\n' "$push_output"
+          digest="$(printf '%s\n' "$push_output" | awk '/digest: sha256:/ {for(i=1;i<=NF;i++) if($i=="digest:") print $(i+1)}')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'Version: %s\nCommit: %s\nCandidate: %s\nDigest: %s\n' "$RELEASE_VERSION" "$GITHUB_SHA" "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"

@@ -23,6 +23,7 @@ RUN curl -fL "$FRONTEND_I18N_URL" -o /tmp/i18n.tar.gz \
 FROM alpine:edge AS builder
 ARG FRONTEND_REPO
 ARG FRONTEND_REF
+ARG OPENLIST_RELEASE_VERSION
 LABEL stage=go-builder
 WORKDIR /app/
 RUN apk add --no-cache bash curl jq gcc git go musl-dev

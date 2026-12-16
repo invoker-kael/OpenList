@@ -22,6 +22,13 @@ else
   git tag -d beta || true
   # Always true if there's no tag
   version=$(git describe --abbrev=0 --tags 2>/dev/null || echo "v0.0.0")
+  if [ -n "${OPENLIST_RELEASE_VERSION:-}" ]; then
+    if [[ ! "$OPENLIST_RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-cloudsync\.(snapshot\.)?[1-9][0-9]*$ ]]; then
+      printf '%s\n' 'Invalid custom OpenList release version' >&2
+      exit 2
+    fi
+    version="$OPENLIST_RELEASE_VERSION"
+  fi
   if [ -n "$OPENLIST_FRONTEND_REF" ]; then
     webVersion="$OPENLIST_FRONTEND_REF"
   else
