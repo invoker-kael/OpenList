@@ -27,7 +27,6 @@ else
       printf '%s\n' 'Invalid custom OpenList release version' >&2
       exit 2
     fi
-    version="$OPENLIST_RELEASE_VERSION"
   fi
   if [ -n "$OPENLIST_FRONTEND_REF" ]; then
     webVersion="$OPENLIST_FRONTEND_REF"
@@ -45,6 +44,7 @@ ldflags="\
 -X 'github.com/OpenListTeam/OpenList/v4/internal/conf.GitAuthor=$gitAuthor' \
 -X 'github.com/OpenListTeam/OpenList/v4/internal/conf.GitCommit=$gitCommit' \
 -X 'github.com/OpenListTeam/OpenList/v4/internal/conf.Version=$version' \
+-X 'github.com/OpenListTeam/OpenList/v4/internal/conf.DistributionVersion=${OPENLIST_RELEASE_VERSION:-}' \
 -X 'github.com/OpenListTeam/OpenList/v4/internal/conf.WebVersion=$webVersion' \
 "
 

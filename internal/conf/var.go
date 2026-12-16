@@ -14,6 +14,18 @@ var (
 	WebVersion string = "rolling"
 )
 
+
+// DistributionVersion is the release identity. Version remains the internal
+// compatibility value used for upgrade patches and last_launched_version.
+var DistributionVersion string
+
+func PublishedVersion() string {
+	if DistributionVersion != "" {
+		return DistributionVersion
+	}
+	return Version
+}
+
 var (
 	Conf       *Config
 	URL        *url.URL

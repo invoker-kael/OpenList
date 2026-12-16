@@ -25,7 +25,10 @@ Author: %s
 Commit ID: %s
 Version: %s
 WebVersion: %s
-`, conf.BuiltAt, goVersion, conf.GitAuthor, conf.GitCommit, conf.Version, conf.WebVersion)
+`, conf.BuiltAt, goVersion, conf.GitAuthor, conf.GitCommit, conf.PublishedVersion(), conf.WebVersion)
+		if conf.DistributionVersion != "" {
+			fmt.Printf("MigrationVersion: %s\n", conf.Version)
+		}
 		os.Exit(0)
 	},
 }

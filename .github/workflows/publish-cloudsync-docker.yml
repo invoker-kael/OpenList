@@ -7,6 +7,10 @@ on:
         description: OpenList custom application version (not an image channel)
         required: true
         type: string
+      expected_migration_version:
+        description: Verify the existing internal version without overriding it
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -69,11 +73,14 @@ jobs:
         env:
           IMAGE: ${{ steps.candidate.outputs.image }}
           RELEASE_VERSION: ${{ steps.candidate.outputs.version }}
+          EXPECTED_MIGRATION_VERSION: ${{ inputs.expected_migration_version }}
         run: |
           set -euo pipefail
+          [[ "$EXPECTED_MIGRATION_VERSION" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
           version_output="$(docker run --rm --entrypoint /entrypoint.sh "$IMAGE" version)"
           printf '%s\n' "$version_output"
           test "$(printf '%s\n' "$version_output" | sed -n 's/^Version: //p')" = "$RELEASE_VERSION"
+          test "$(printf '%s\n' "$version_output" | sed -n 's/^MigrationVersion: //p')" = "$EXPECTED_MIGRATION_VERSION"
           built_commit="$(printf '%s\n' "$version_output" | sed -n 's/^Commit ID: //p')"
           [[ "$built_commit" =~ ^[0-9a-f]{7,40}$ && "$GITHUB_SHA" == "$built_commit"* ]]
           test "$(printf '%s\n' "$version_output" | sed -n 's/^WebVersion: //p')" = "0a2d5e185bbf91c6b867904d806fbfd6f2fe20f9"
