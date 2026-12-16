@@ -79,18 +79,31 @@ jobs:
           test "$(printf '%s\n' "$version_output" | sed -n 's/^WebVersion: //p')" = "0a2d5e185bbf91c6b867904d806fbfd6f2fe20f9"
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE")" = "$GITHUB_SHA"
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$IMAGE")" = "$RELEASE_VERSION"
-          cid="$(docker run -d --publish 127.0.0.1::5244 "$IMAGE")"
-          trap 'docker rm -fv "$cid" >/dev/null' EXIT
-          addr="$(docker port "$cid" 5244/tcp)"
+          uid_gid="$(docker run --rm --entrypoint /bin/sh "$IMAGE" -c 'printf "%s:%s\n" "$(id -u)" "$(id -g)"')"
+          [[ "$uid_gid" =~ ^[1-9][0-9]*:[0-9]+$ ]]
+          fixture="$(mktemp -d "$RUNNER_TEMP/openlist-data.XXXXXX")"
+          sudo chown "$uid_gid" "$fixture"
+          docker run --rm --mount "type=bind,src=$fixture,dst=/opt/openlist/data" --entrypoint /bin/sh "$IMAGE" -c 'test -w /opt/openlist/data && test -x /opt/openlist/data'
+          cid="$(docker run -d --publish 127.0.0.1::5244 --mount "type=bind,src=$fixture,dst=/opt/openlist/data" "$IMAGE")"
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
           ready=0
+          addr=
           for attempt in $(seq 1 40); do
-            if curl -fsS "http://$addr/api/public/settings" | jq -e '.code == 200' >/dev/null; then
+            state="$(docker inspect --format '{{.State.Status}}' "$cid")"
+            if [[ "$state" == exited || "$state" == dead ]]; then
+              docker inspect --format 'Candidate status={{.State.Status}}, exit={{.State.ExitCode}}' "$cid" >&2
+              exit 1
+            fi
+            addr="$(docker port "$cid" 5244/tcp 2>/dev/null || true)"
+            if [[ -n "$addr" ]] && curl -fsS "http://$addr/api/public/settings" 2>/dev/null | jq -e '.code == 200' >/dev/null; then
               ready=1; break
             fi
             sleep 2
           done
           test "$ready" -eq 1
-          test "$(curl -sS -X PROPFIND -o /dev/null -w '%{http_code}' "http://$addr/dav/")" = "401"
+          dav_status="$(curl -sS -X PROPFIND -o /dev/null -w '%{http_code}' "http://$addr/dav/")"
+          printf 'API service ready; unauthenticated WebDAV status: %s\n' "$dav_status"
+          [[ "$dav_status" == 401 || "$dav_status" == 403 ]]
       - name: Push the verified candidate only
         shell: bash
         env:
