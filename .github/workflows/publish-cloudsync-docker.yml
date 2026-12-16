@@ -28,7 +28,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/49816462593" | jq -e --arg c "$QUALIFIED_COMMIT" '.head_sha==$c and .conclusion=="success"' >/dev/null
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/feature/cloudsync-writeback" --jq .object.sha)" = "$QUALIFIED_COMMIT"
       - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551679f
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
         with:
           username: invokerkael
           password: ${{ secrets.DOCKERHUB_TOKEN }}
