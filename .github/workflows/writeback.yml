@@ -2,7 +2,7 @@ name: WebDAV Writeback Tests
 
 on:
   push:
-    branches: ["feature/cloudsync-writeback"]
+    branches: ["custom"]
     paths:
       - "internal/writeback/**"
       - "internal/mem/**"
