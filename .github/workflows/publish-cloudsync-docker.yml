@@ -1,10 +1,5 @@
 name: Build and publish CloudSync Docker image
 on:
-  push:
-    branches:
-      - custom
-    paths-ignore:
-      - '**.md'
   workflow_dispatch:
 
 permissions:
