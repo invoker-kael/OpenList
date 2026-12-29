@@ -1,22 +1,6 @@
 name: WebDAV Writeback Tests
 
 on:
-  push:
-    branches: ["custom"]
-    paths:
-      - "internal/writeback/**"
-      - "internal/mem/**"
-      - "internal/bootstrap/config.go"
-      - "internal/model/webdav_writeback.go"
-      - "internal/db/db.go"
-      - "internal/conf/**"
-      - "server/webdav/**"
-      - "server/handles/webdav_writeback.go"
-      - "server/handles/user.go"
-      - "server/handles/user_test.go"
-      - "server/router.go"
-      - "drivers/115/**"
-      - ".github/workflows/writeback.yml"
   pull_request:
     branches: ["main"]
     paths:
