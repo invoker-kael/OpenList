@@ -1,50 +1,49 @@
-name: Promote independently qualified OpenList artifact
+name: Build and publish CloudSync Docker image
 on:
   push:
     branches:
-      - ops/cloudsync-promote-20261216
+      - custom
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
+
 permissions:
   contents: read
-  actions: read
+
 concurrency:
-  group: cloudsync-release-v4.2.10-cloudsync.snapshot.1
+  group: cloudsync-release-${{ github.ref }}
   cancel-in-progress: false
+
 jobs:
-  promote:
+  build-and-push:
     runs-on: ubuntu-latest
-    env:
-      SOURCE: invokerkael/openlist@sha256:08e6a4471682d3d8cd62a9ada30ddd550b530d5c3c37bb1d86bd33e340e6769c
-      TARGET: invokerkael/openlist:v4.2.10-cloudsync.snapshot.1
-      DIGEST: sha256:08e6a4471682d3d8cd62a9ada30ddd550b530d5c3c37bb1d86bd33e340e6769c
-      QUALIFIED_COMMIT: 64fbdf11b032eabbad5b7aac20b4285d252898c6
+    timeout-minutes: 90
     steps:
-      - name: Verify qualification run and current release source
-        shell: bash
+      - name: Check out custom branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to Docker Hub
         env:
-          GH_TOKEN: ${{ github.token }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49816462593" | jq -e --arg c "$QUALIFIED_COMMIT" '.head_sha==$c and .conclusion=="success"' >/dev/null
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/feature/cloudsync-writeback" --jq .object.sha)" = "$QUALIFIED_COMMIT"
-      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
-        with:
-          username: invokerkael
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Promote exact digest without building
-        shell: bash
+          : "${DOCKERHUB_TOKEN:?DOCKERHUB_TOKEN secret is required}"
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username invokerkael --password-stdin
+      - name: Build, inspect, and publish image
+        env:
+          SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          inspect() { docker buildx imagetools inspect "$1"; }
-          extract() { awk '$1=="Digest:"{print $2;exit}'; }
-          test "$(inspect "$SOURCE" | extract)" = "$DIGEST"
-          if output="$(inspect "$TARGET" 2>&1)"; then
-            test "$(extract <<<"$output")" = "$DIGEST"
-          else
-            grep -Eqi 'not found|manifest unknown' <<<"$output" || { printf '%s\n' "$output" >&2; exit 2; }
-            docker buildx imagetools create --prefer-index=false --tag "$TARGET" "$SOURCE"
-          fi
-          result="$(inspect "$TARGET" | extract)"
-          test "$result" = "$DIGEST"
-          printf 'Released %s at %s for commit %s\n' "$TARGET" "$result" "$QUALIFIED_COMMIT" | tee -a "$GITHUB_STEP_SUMMARY"
+          short="${SOURCE_SHA:0:8}"
+          date_tag="$(date -u +%Y%m%d)"
+          tag="v4.2.10-cloudsync.${date_tag}-${short}"
+          image="invokerkael/openlist:${tag}"
+          docker build --pull --platform linux/amd64 \
+            --label "org.opencontainers.image.revision=${SOURCE_SHA}" \
+            --label "org.opencontainers.image.version=${tag}" \
+            --tag "$image" .
+          digest="$(docker buildx imagetools inspect "$image" 2>/dev/null | awk '$1=="Digest:"{print $2;exit}' || true)"
+          docker push "$image"
+          digest="$(docker buildx imagetools inspect "$image" | awk '$1=="Digest:"{print $2;exit}')"
+          printf -- '- Docker image: `%s@%s`\n' "$image" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          printf 'image=%s\ndigest=%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
