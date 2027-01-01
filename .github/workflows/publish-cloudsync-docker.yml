@@ -34,11 +34,18 @@ jobs:
           tag="v4.2.10-cloudsync.${date_tag}-${short}"
           image="invokerkael/openlist:${tag}"
           docker build --pull --platform linux/amd64 \
+            --build-arg "OPENLIST_RELEASE_VERSION=${tag}" \
             --label "org.opencontainers.image.revision=${SOURCE_SHA}" \
             --label "org.opencontainers.image.version=${tag}" \
             --tag "$image" .
-          digest="$(docker buildx imagetools inspect "$image" 2>/dev/null | awk '$1=="Digest:"{print $2;exit}' || true)"
+          if prev_inspect="$(docker buildx imagetools inspect "$image" 2>/dev/null)"; then
+            digest="$(printf '%s\n' "$prev_inspect" | awk '$1=="Digest:" && !found {print $2; found=1}')"
+          else
+            digest=""
+          fi
           docker push "$image"
-          digest="$(docker buildx imagetools inspect "$image" | awk '$1=="Digest:"{print $2;exit}')"
+          inspect_out="$(docker buildx imagetools inspect "$image")"
+          digest="$(printf '%s\n' "$inspect_out" | awk '$1=="Digest:" && !found {print $2; found=1}')"
+          test -n "$digest"
           printf -- '- Docker image: `%s@%s`\n' "$image" "$digest" >> "$GITHUB_STEP_SUMMARY"
           printf 'image=%s\ndigest=%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
